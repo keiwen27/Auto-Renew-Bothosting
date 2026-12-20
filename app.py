@@ -252,8 +252,13 @@ def _xdotool_click(x: int, y: int):
 
     _activate_window()
     try:
+        # 先移到目标附近再移到目标点, 模拟真人鼠标移动轨迹
+        px = x + random.randint(-90, -40)
+        py = y + random.randint(-60, 60)
+        subprocess.run(["xdotool", "mousemove", "--sync", str(px), str(py)], timeout=3, stderr=subprocess.DEVNULL)
+        time.sleep(random.uniform(0.15, 0.35))
         subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
-        time.sleep(0.15)
+        time.sleep(random.uniform(0.12, 0.28))
         subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
     except Exception:
         os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
@@ -327,48 +332,89 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
         print(f"⚠️ 底层点击失败: {e}")
         return False
 
-def click_turnstile(sb, strategy="cdp") -> bool:
+def _screen_coords(sb):
+    """返回 Turnstile 组件信息(视口坐标) 以及点击点的屏幕绝对坐标 (ax, ay)"""
     coords = js(sb, TS_COORDS_JS)
+    if not coords:
+        return None, None
+    try:
+        wi = js(sb, "return '' + (window.screenX || 0) + '|' + (window.screenY || 0) + '|' +"
+                    " window.outerHeight + '|' + window.innerHeight;", "")
+        parts = str(wi).split("|")
+        sx, sy = int(parts[0] or 0), int(parts[1] or 0)
+        bar = int(parts[2] or 800) - int(parts[3] or 768)
+        return coords, (int(coords["cx"]) + sx, int(coords["cy"]) + sy + bar)
+    except Exception as e:
+        print(f"⚠️ 计算屏幕坐标失败, 回退到视口坐标: {e}")
+        return coords, (int(coords["cx"]), int(coords["cy"]))
+
+def _gui_click_xy(sb, ax: int, ay: int) -> bool:
+    """用 SeleniumBase 的 PyAutoGUI 系统级鼠标点击 (X11 XTEST, 带缓动移动)"""
+    try:
+        fn = getattr(sb, "uc_gui_click_x_y", None)
+        if fn is None:
+            fn = getattr(getattr(sb, "driver", None), "uc_gui_click_x_y", None)
+        if fn is None:
+            print("⚠️ 当前 SeleniumBase 无 uc_gui_click_x_y")
+            return False
+        fn(ax, ay, timeframe=0.35)
+        return True
+    except Exception as e:
+        print(f"⚠️ PyAutoGUI 点击失败: {type(e).__name__}: {e}")
+        return False
+
+def click_turnstile(sb, strategy="xdotool") -> bool:
+    coords, absxy = _screen_coords(sb)
     if coords:
         print(f"🎯 Turnstile 位置: iframe=({coords.get('x')},{coords.get('y')}) "
-              f"{coords.get('w')}x{coords.get('h')}, 点击点=({coords['cx']},{coords['cy']}), 策略={strategy}")
+              f"{coords.get('w')}x{coords.get('h')}, 视口点击点=({coords['cx']},{coords['cy']}), "
+              f"屏幕点击点={absxy}, 策略={strategy}")
+
+    if strategy == "xdotool":
+        if coords and absxy:
+            print(f"🖱️ xdotool 系统鼠标点击 ({absxy[0]}, {absxy[1]})")
+            _xdotool_click(absxy[0], absxy[1])
+            time.sleep(2)
+            return True
+    if strategy == "gui":
+        if coords and absxy:
+            print(f"🖱️ PyAutoGUI 系统鼠标点击 ({absxy[0]}, {absxy[1]})")
+            if _gui_click_xy(sb, absxy[0], absxy[1]):
+                time.sleep(2)
+                return True
+    if strategy == "disconnect":
+        # 断开 CDP 后用系统鼠标点击, 避免自动化特征在验证期间被 Turnstile 识别
+        if coords and absxy:
+            drv = getattr(sb, "driver", None)
+            disconnected = False
+            try:
+                if drv is not None and hasattr(drv, "disconnect"):
+                    drv.disconnect()
+                    disconnected = True
+                    print("🔌 已断开 CDP")
+            except Exception as e:
+                print(f"⚠️ 断开 CDP 失败: {type(e).__name__}: {e}")
+            _xdotool_click(absxy[0], absxy[1])
+            time.sleep(8)
+            if disconnected:
+                try:
+                    drv.reconnect(3)
+                    print("🔌 已重新连接 CDP")
+                except Exception as e:
+                    print(f"⚠️ 重连 CDP 失败: {type(e).__name__}: {e}")
+            time.sleep(2)
+            return True
     if strategy == "cdp" and coords:
         if _cdp_click_xy(sb, int(coords["cx"]), int(coords["cy"])):
             time.sleep(2)
             return True
-    if strategy == "uc":
-        try:
-            if hasattr(sb, "uc_gui_click_captcha"):
-                print("🖱️ 调用 SeleniumBase uc_gui_click_captcha ...")
-                sb.uc_gui_click_captcha()
-                return True
-        except Exception as e:
-            print(f"⚠️ uc_gui_click_captcha 出错: {type(e).__name__}: {e}")
-    if strategy == "xdotool":
-        if _click_turnstile(sb):
-            return True
-    if coords:
-        try:
-            if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
-                print(f"🖱️ 坐标点击 Turnstile ({coords['cx']},{coords['cy']})")
-                sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
-                return True
-        except Exception as e:
-            print(f"⚠️ 坐标点击失败: {e}")
-    try:
-        if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
-            print("🖱️ 兜底调用cdp点击 ...")
-            sb.cdp.click_captcha()
-            return True
-        print("⚠️ 当前 SeleniumBase 版本无 sb.cdp.click_captcha")
-    except Exception as e:
-        print(f"⚠️ click_captcha 出错: {e}")
     return False
 
-TURNSTILE_STRATEGIES = ["cdp", "uc", "xdotool"]
+TURNSTILE_STRATEGIES = ["xdotool", "disconnect", "gui", "cdp"]
 
-def solve_turnstile(sb, timeout=45, tag="Turnstile", first_wait=6) -> bool:
+def solve_turnstile(sb, timeout=45, tag="Turnstile", first_wait=6, strategy="xdotool") -> bool:
     if turnstile_token(sb):
+        print(f"✅ {tag}已通过(已获取 token)")
         return True
 
     deadline = time.time() + timeout
@@ -380,13 +426,10 @@ def solve_turnstile(sb, timeout=45, tag="Turnstile", first_wait=6) -> bool:
             return True
         if time.time() >= next_click:
             clicks += 1
-            strategy = TURNSTILE_STRATEGIES[(clicks - 1) % len(TURNSTILE_STRATEGIES)]
             print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框 (策略={strategy})...")
             click_turnstile(sb, strategy=strategy)
-            if clicks == 1:
-                time.sleep(3)
-                save_debug_shot(sb, f"ts_click1_{tag}.png")
-            next_click = time.time() + 9 + random.uniform(0, 3)
+            save_debug_shot(sb, f"ts_click{clicks}_{tag}_{strategy}.png")
+            next_click = time.time() + 10 + random.uniform(0, 3)
         time.sleep(2)
     ok = bool(turnstile_token(sb))
     if not ok:
@@ -398,9 +441,9 @@ def solve_turnstile(sb, timeout=45, tag="Turnstile", first_wait=6) -> bool:
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
     return ok
 
-def handle_turnstile(sb, timeout=45) -> bool:
+def handle_turnstile(sb, timeout=45, strategy="xdotool") -> bool:
     print("🛡️ 处理 Turnstile 验证...")
-    return solve_turnstile(sb, timeout=timeout, tag="Turnstile", first_wait=6)
+    return solve_turnstile(sb, timeout=timeout, tag="Turnstile", first_wait=6, strategy=strategy)
     
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
@@ -851,12 +894,20 @@ def main():
         # 点击外部续期按钮等待弹窗
         if outer_renew_selector:
             turnstile_passed = False
-            for ts_round in range(1, 4):
-                print(f"🔄 [第 {ts_round}/3 轮] 点击外部续期按钮，等待验证窗口...")
+            # 每轮使用不同的真实鼠标点击策略, 失败则刷新页面拿全新挑战
+            # (CDP 合成的鼠标事件会被 Turnstile 判定为 Verification failed, 因此不再优先使用)
+            round_strategies = ["xdotool", "disconnect", "gui"]
+            for ts_round in range(1, len(round_strategies) + 1):
+                strategy = round_strategies[ts_round - 1]
+                print(f"🔄 [第 {ts_round}/{len(round_strategies)} 轮] 点击外部续期按钮，等待验证窗口 (点击策略={strategy})...")
                 try:
                     if ts_round > 1:
                         # 上一轮 Turnstile 验证失败时, 刷新页面重新拿一个全新的挑战
-                        sb.open(BILLINGS_URL)
+                        if strategy == "disconnect":
+                            # 断开 CDP 状态下打开页面, 减少自动化特征
+                            sb.uc_open_with_reconnect(BILLINGS_URL, reconnect_time=4)
+                        else:
+                            sb.open(BILLINGS_URL)
                         sb.wait_for_ready_state_complete()
                         sb.sleep(3)
                     sb.sleep(2)
@@ -875,17 +926,7 @@ def main():
                         print(f"🖼️ 页面 iframe: {ifr_info}")
                     except Exception:
                         pass
-                    turnstile_passed = handle_turnstile(sb)
-                    if not turnstile_passed:
-                        print("❌ 本轮 Turnstile 验证失败，尝试兜底点击...")
-                        try:
-                            sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
-                            sb.sleep(4)
-                            turnstile_passed = bool(turnstile_token(sb))
-                            if not turnstile_passed:
-                                save_debug_shot(sb, f"ts_after_fallback_r{ts_round}.png")
-                        except Exception as e:
-                            print(f"⚠️ 兜底点击失败: {e}")
+                    turnstile_passed = handle_turnstile(sb, strategy=strategy)
                 else:
                     print("ℹ️ 未检测到 Turnstile")
 
