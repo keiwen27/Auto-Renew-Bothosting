@@ -1,67 +1,8 @@
-import json
 import os
 import subprocess
 import time
 
 from seleniumbase import SB
-
-DUMP_JS = """
-function walk(root, out, depth) {
-    if (depth > 6) return;
-    var ifr = root.querySelectorAll('iframe');
-    for (var i = 0; i < ifr.length; i++) {
-        var r = ifr[i].getBoundingClientRect();
-        if (r.width > 0 || (ifr[i].src || '').indexOf('challenge') >= 0) {
-            out.push('iframe[' + Math.round(r.x) + ',' + Math.round(r.y) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) + '] ' + (ifr[i].src || '').substring(0, 110));
-        }
-    }
-    var ts = root.querySelectorAll('[class*="turnstile"], [id*="turnstile"], [class*="cf-"], input[name="cf-turnstile-response"]');
-    for (var j = 0; j < ts.length; j++) {
-        var rr = ts[j].getBoundingClientRect();
-        var cls = String(ts[j].className || '');
-        out.push('ts<' + ts[j].tagName + '> [' + Math.round(rr.x) + ',' + Math.round(rr.y) + ' ' + Math.round(rr.width) + 'x' + Math.round(rr.height) + '] class=' + cls.substring(0, 60) + ' id=' + (ts[j].id || ''));
-    }
-    var all = root.querySelectorAll('*');
-    for (var k = 0; k < all.length; k++) {
-        if (all[k].shadowRoot) walk(all[k].shadowRoot, out, depth + 1);
-    }
-}
-var out = [];
-walk(document, out, 0);
-out.push('turnstile_api=' + (typeof window.turnstile));
-var inp = document.querySelector('input[name="cf-turnstile-response"]');
-out.push('token_input_len=' + (inp ? (inp.value || '').length : -1));
-return out.join('\\n');
-"""
-
-COORDS_JS = """
-function findWidget(root, depth) {
-    if (depth > 6) return null;
-    var els = root.querySelectorAll('iframe');
-    for (var i = 0; i < els.length; i++) {
-        var src = els[i].src || '';
-        if (src.indexOf('challenges.cloudflare.com') >= 0 || src.indexOf('challenge-platform') >= 0) {
-            var r = els[i].getBoundingClientRect();
-            if (r.width > 50 && r.height > 20) return els[i];
-        }
-    }
-    var all = root.querySelectorAll('*');
-    for (var j = 0; j < all.length; j++) {
-        if (all[j].shadowRoot) {
-            var f = findWidget(all[j].shadowRoot, depth + 1);
-            if (f) return f;
-        }
-    }
-    return null;
-}
-var hit = findWidget(document, 0);
-if (!hit) return null;
-var r = hit.getBoundingClientRect();
-return {cx: Math.round(r.x + 30), cy: Math.round(r.y + r.height / 2),
-        sx: window.screenX || 0, sy: window.screenY || 0,
-        bar: (window.outerHeight || 800) - (window.innerHeight || 768),
-        x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)};
-"""
 
 
 def shot(sb, name):
@@ -89,8 +30,22 @@ def xdotool_click(x, y):
     subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
 
 
+TOKEN_JS = """
+try { if (window.turnstile && window.turnstile.getResponse) {
+    var t = window.turnstile.getResponse();
+    if (t) return 'api_len=' + t.length;
+} } catch (e) {}
+var inp = document.querySelector('input[name="cf-turnstile-response"]');
+return 'input_len=' + (inp ? (inp.value || '').length : -1);
+"""
+
+GEOM_JS = """
+return [window.screenX||0, window.screenY||0, window.outerHeight||0, window.innerHeight||0,
+        window.outerWidth||0, window.innerWidth||0, window.devicePixelRatio||1].join('|');
+"""
+
 with SB(uc=True, headless=False, locale_code="en-US") as sb:
-    print("=== bot-hosting login page real Turnstile ===")
+    print("=== bot-hosting login page real Turnstile v3 ===")
     try:
         sb.uc_open_with_reconnect("https://bot-hosting.net/login", reconnect_time=4)
         time.sleep(4)
@@ -100,38 +55,26 @@ with SB(uc=True, headless=False, locale_code="en-US") as sb:
             time.sleep(10)
         except Exception as e:
             print("click continue err", e)
-        time.sleep(3)
-        print("--- DUMP ---")
-        try:
-            print(sb.execute_script(DUMP_JS))
-        except Exception as e:
-            print("dump err", type(e).__name__, e)
-        print("--- END DUMP ---")
-        shot(sb, "login2_before.png")
-        c = None
-        for _ in range(10):
-            try:
-                c = sb.execute_script(COORDS_JS)
-            except Exception as e:
-                print("coords err", type(e).__name__, e)
-            if c:
-                break
-            time.sleep(1)
-        print("coords =", c)
-        if c:
-            ax = int(c["cx"]) + int(c["sx"])
-            ay = int(c["cy"]) + int(c["sy"]) + int(c["bar"])
-            print("xdotool click at", ax, ay)
-            xdotool_click(ax, ay)
-            time.sleep(6)
-            shot(sb, "login2_after1.png")
-            time.sleep(8)
-            shot(sb, "login2_after2.png")
-            try:
-                print("token after:", sb.execute_script("try { if (window.turnstile && window.turnstile.getResponse) return 'api:' + (window.turnstile.getResponse() || '').length; } catch(e){} var i=document.querySelector('input[name=\"cf-turnstile-response\"]'); return i ? 'input:' + (i.value||'').length : 'none';"))
-            except Exception as e:
-                print("token err", e)
+        time.sleep(2)
+        geom = sb.execute_script(GEOM_JS)
+        print("geom(sx|sy|outerH|innerH|outerW|innerW|dpr) =", geom)
+        p = [float(v) for v in str(geom).split("|")]
+        bar = p[2] - p[3]
+        vx, vy = 509, 457
+        ax, ay = int(vx + p[0]), int(vy + p[1] + bar)
+        print("click screen coords =", ax, ay)
+        shot(sb, "v3_before.png")
+        xdotool_click(ax, ay)
+        time.sleep(5)
+        shot(sb, "v3_after1.png")
+        print("token1:", sb.execute_script(TOKEN_JS))
+        time.sleep(7)
+        shot(sb, "v3_after2.png")
+        print("token2:", sb.execute_script(TOKEN_JS))
+        time.sleep(8)
+        shot(sb, "v3_after3.png")
+        print("token3:", sb.execute_script(TOKEN_JS))
     except Exception as e:
         print("ERR", type(e).__name__, e)
 
-print("DIAG2 DONE")
+print("DIAG3 DONE")
