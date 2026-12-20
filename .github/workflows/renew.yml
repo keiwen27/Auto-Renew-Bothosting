@@ -55,10 +55,27 @@ jobs:
           ./usque register -a -n gh-actions-renew
           test -s config.json
           nohup ./usque http-proxy -b 127.0.0.1 -p 1080 > usque.log 2>&1 &
-          sleep 8
+          READY=0
+          for i in $(seq 1 15); do
+            if curl -s --max-time 15 -x http://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace | grep -q "warp=on"; then
+              READY=1
+              echo "✅ WARP 代理就绪 (第 $i 次探测)"
+              break
+            fi
+            echo "⏳ 等待 WARP 代理就绪 ($i/15)..."
+            sleep 4
+          done
+          if [ "$READY" != "1" ]; then
+            echo "⚠️ WARP 代理未就绪, 本次改用直连"
+            head -20 usque.log || true
+            exit 0
+          fi
           echo "--- trace via warp ---"
           curl -s --max-time 25 -x http://127.0.0.1:1080 https://www.cloudflare.com/cdn-cgi/trace \
             | grep -E "^(ip|loc|warp)=" || true
+          echo "--- warmup bot-hosting.net ---"
+          curl -s --max-time 25 -x http://127.0.0.1:1080 -o /dev/null \
+            -w "HTTP %{http_code} in %{time_total}s\n" https://bot-hosting.net/ || true
           echo "IS_PROXY=true" >> "$GITHUB_ENV"
           echo "PROXY_SERVER=http://127.0.0.1:1080" >> "$GITHUB_ENV"
 

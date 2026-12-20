@@ -450,7 +450,7 @@ def get_current_ip(proxy_server: str = "") -> str:
     proxies = None
     if proxy_server:
         proxies = {"http": proxy_server, "https": proxy_server}
-    response = requests.get("https://api.ip.sb/ip", proxies=proxies, timeout=15)
+    response = requests.get("https://api.ip.sb/ip", proxies=proxies, timeout=25)
     response.raise_for_status()
     return response.text.strip()
 
@@ -526,30 +526,41 @@ def get_expiry_from_dom(sb) -> str:
 def cookie_login(sb) -> bool:
     """注入 session_token cookie 后访问账单页验证"""
     global _ACCOUNT_EMAIL
-    print("🚀 启动浏览器...")
-    sb.open("https://bot-hosting.net/")
-    sb.wait_for_ready_state_complete()
-    sb.sleep(2)
+    try:
+        print("🚀 启动浏览器...")
+        sb.open("https://bot-hosting.net/")
+        sb.wait_for_ready_state_complete()
+        sb.sleep(2)
+        if "bot-hosting.net" not in (sb.get_current_url() or ""):
+            print(f"❌ 首页未加载成功, 跳过 Cookie 登录, 当前URL: {sb.get_current_url()}")
+            return False
 
-    print("📝 注入 Cookie...")
-    for name, value in COOKIES.items():
-        if value:
-            sb.add_cookie({"name": name, "value": value, "domain": "bot-hosting.net"})
+        print("📝 注入 Cookie...")
+        for name, value in COOKIES.items():
+            if value:
+                try:
+                    sb.add_cookie({"name": name, "value": value, "domain": "bot-hosting.net"})
+                except Exception as e:
+                    print(f"⚠️ 注入 Cookie {name} 失败: {type(e).__name__}: {str(e)[:120]}")
+                    return False
 
-    print(f"🌐 访问 {BILLINGS_URL} ...")
-    sb.open(BILLINGS_URL)
-    sb.wait_for_ready_state_complete()
-    sb.sleep(3)
-    current_url = sb.get_current_url()
-    current_title = sb.get_title()
-    print(f"📝 当前URL: {current_url}, Title: {current_title}")
+        print(f"🌐 访问 {BILLINGS_URL} ...")
+        sb.open(BILLINGS_URL)
+        sb.wait_for_ready_state_complete()
+        sb.sleep(3)
+        current_url = sb.get_current_url()
+        current_title = sb.get_title()
+        print(f"📝 当前URL: {current_url}, Title: {current_title}")
 
-    if is_billings_url(current_url):
-        print("✅ SESSION_TOKEN 登录成功, 当前已到达账单页")
-        _ACCOUNT_EMAIL = scrape_page_email(sb)
-        return True
-    print(f"❌ SESSION_TOKEN 登录失败，当前URL: {current_url}, 当前标题: {current_title}")
-    return False
+        if is_billings_url(current_url):
+            print("✅ SESSION_TOKEN 登录成功, 当前已到达账单页")
+            _ACCOUNT_EMAIL = scrape_page_email(sb)
+            return True
+        print(f"❌ SESSION_TOKEN 登录失败，当前URL: {current_url}, 当前标题: {current_title}")
+        return False
+    except Exception as e:
+        print(f"❌ SESSION_TOKEN Cookie 登录异常: {type(e).__name__}: {str(e)[:150]}")
+        return False
 
 # ---------- 登录方式: Discord OAuth ----------
 DISCORD_CLIENT_ID   = "884382422530158623"
