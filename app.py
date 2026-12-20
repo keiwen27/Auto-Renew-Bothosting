@@ -263,16 +263,25 @@ def turnstile_token(sb) -> str:
     return token if isinstance(token, str) else ""
 
 def _cdp_click_xy(sb, x: int, y: int) -> bool:
-    """通过 CDP 在页面视口坐标派发真实鼠标点击 (不受 X11 窗口偏移影响)"""
+    """通过 CDP 在页面视口坐标派发真实鼠标点击 (带类人鼠标移动轨迹)"""
     try:
         driver = getattr(sb, "driver", None)
         if driver is None:
             return False
+        # 从附近随机起点分步移动到目标点, 模拟真人鼠标轨迹
+        sx = max(1, x - random.randint(80, 200))
+        sy = max(1, y - random.randint(40, 120))
+        steps = 8
+        for i in range(1, steps + 1):
+            mx = int(sx + (x - sx) * i / steps + random.uniform(-2, 2))
+            my = int(sy + (y - sy) * i / steps + random.uniform(-2, 2))
+            driver.execute_cdp_cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": mx, "y": my})
+            time.sleep(random.uniform(0.02, 0.06))
         driver.execute_cdp_cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
-        time.sleep(0.15)
+        time.sleep(random.uniform(0.15, 0.35))
         driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
             "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})
-        time.sleep(0.08)
+        time.sleep(random.uniform(0.05, 0.12))
         driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
             "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})
         return True
@@ -318,17 +327,26 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
         print(f"⚠️ 底层点击失败: {e}")
         return False
 
-def click_turnstile(sb) -> bool:
+def click_turnstile(sb, strategy="cdp") -> bool:
     coords = js(sb, TS_COORDS_JS)
     if coords:
         print(f"🎯 Turnstile 位置: iframe=({coords.get('x')},{coords.get('y')}) "
-              f"{coords.get('w')}x{coords.get('h')}, 点击点=({coords['cx']},{coords['cy']})")
-        # 1) CDP 视口坐标真实鼠标点击 (不受 X11 窗口偏移影响)
+              f"{coords.get('w')}x{coords.get('h')}, 点击点=({coords['cx']},{coords['cy']}), 策略={strategy}")
+    if strategy == "cdp" and coords:
         if _cdp_click_xy(sb, int(coords["cx"]), int(coords["cy"])):
             time.sleep(2)
             return True
-    if _click_turnstile(sb):
-        return True
+    if strategy == "uc":
+        try:
+            if hasattr(sb, "uc_gui_click_captcha"):
+                print("🖱️ 调用 SeleniumBase uc_gui_click_captcha ...")
+                sb.uc_gui_click_captcha()
+                return True
+        except Exception as e:
+            print(f"⚠️ uc_gui_click_captcha 出错: {type(e).__name__}: {e}")
+    if strategy == "xdotool":
+        if _click_turnstile(sb):
+            return True
     if coords:
         try:
             if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
@@ -347,7 +365,9 @@ def click_turnstile(sb) -> bool:
         print(f"⚠️ click_captcha 出错: {e}")
     return False
 
-def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
+TURNSTILE_STRATEGIES = ["cdp", "uc", "xdotool"]
+
+def solve_turnstile(sb, timeout=45, tag="Turnstile", first_wait=6) -> bool:
     if turnstile_token(sb):
         return True
 
@@ -360,12 +380,13 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
             return True
         if time.time() >= next_click:
             clicks += 1
-            print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
-            click_turnstile(sb)
+            strategy = TURNSTILE_STRATEGIES[(clicks - 1) % len(TURNSTILE_STRATEGIES)]
+            print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框 (策略={strategy})...")
+            click_turnstile(sb, strategy=strategy)
             if clicks == 1:
                 time.sleep(3)
                 save_debug_shot(sb, f"ts_click1_{tag}.png")
-            next_click = time.time() + 10 + random.uniform(0, 3)
+            next_click = time.time() + 9 + random.uniform(0, 3)
         time.sleep(2)
     ok = bool(turnstile_token(sb))
     if not ok:
@@ -377,9 +398,9 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
     return ok
 
-def handle_turnstile(sb) -> bool:
+def handle_turnstile(sb, timeout=45) -> bool:
     print("🛡️ 处理 Turnstile 验证...")
-    return solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8)
+    return solve_turnstile(sb, timeout=timeout, tag="Turnstile", first_wait=6)
     
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
@@ -829,39 +850,49 @@ def main():
 
         # 点击外部续期按钮等待弹窗
         if outer_renew_selector:
-            print("🔄 点击外部续期按钮，等待验证窗口...")
-            try:
-                sb.sleep(2)
-                sb.click(outer_renew_selector)
-                sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
-            except Exception as e:
-                print(f"❌ 点击外部按钮失败: {e}")
-                send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
-                return
-
-            # 处理弹窗中的 Turnstile
-            turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
-            if wait_turnstile_present(sb):
-                save_debug_shot(sb, "modal_turnstile.png")
+            turnstile_passed = False
+            for ts_round in range(1, 4):
+                print(f"🔄 [第 {ts_round}/3 轮] 点击外部续期按钮，等待验证窗口...")
                 try:
-                    ifr_info = js(sb, "return Array.prototype.map.call(document.querySelectorAll('iframe'), function(f){var r=f.getBoundingClientRect(); return (f.src||'').substring(0,80)+' ['+Math.round(r.x)+','+Math.round(r.y)+' '+Math.round(r.width)+'x'+Math.round(r.height)+']';}).join(' | ');", "")
-                    print(f"🖼️ 页面 iframe: {ifr_info}")
-                except Exception:
-                    pass
-                turnstile_passed = handle_turnstile(sb)
-                if not turnstile_passed:
-                    print("❌ Turnstile 验证失败，尝试兜底点击...")
+                    if ts_round > 1:
+                        # 上一轮 Turnstile 验证失败时, 刷新页面重新拿一个全新的挑战
+                        sb.open(BILLINGS_URL)
+                        sb.wait_for_ready_state_complete()
+                        sb.sleep(3)
+                    sb.sleep(2)
+                    sb.click(outer_renew_selector)
+                    sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
+                except Exception as e:
+                    print(f"❌ 第 {ts_round} 轮点击外部按钮失败: {e}")
+                    continue
+
+                # 处理弹窗中的 Turnstile
+                turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
+                if wait_turnstile_present(sb):
+                    save_debug_shot(sb, f"modal_turnstile_r{ts_round}.png")
                     try:
-                        sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
-                        sb.sleep(4)
-                        turnstile_passed = bool(turnstile_token(sb))
-                        if not turnstile_passed:
-                            save_debug_shot(sb, "ts_after_fallback.png")
-                    except Exception as e:
-                        print(f"⚠️ 兜底点击失败: {e}")
-                    # sb.save_screenshot("turnstile_failed.png")
-            else:
-                print("ℹ️ 未检测到 Turnstile")
+                        ifr_info = js(sb, "return Array.prototype.map.call(document.querySelectorAll('iframe'), function(f){var r=f.getBoundingClientRect(); return (f.src||'').substring(0,80)+' ['+Math.round(r.x)+','+Math.round(r.y)+' '+Math.round(r.width)+'x'+Math.round(r.height)+']';}).join(' | ');", "")
+                        print(f"🖼️ 页面 iframe: {ifr_info}")
+                    except Exception:
+                        pass
+                    turnstile_passed = handle_turnstile(sb)
+                    if not turnstile_passed:
+                        print("❌ 本轮 Turnstile 验证失败，尝试兜底点击...")
+                        try:
+                            sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
+                            sb.sleep(4)
+                            turnstile_passed = bool(turnstile_token(sb))
+                            if not turnstile_passed:
+                                save_debug_shot(sb, f"ts_after_fallback_r{ts_round}.png")
+                        except Exception as e:
+                            print(f"⚠️ 兜底点击失败: {e}")
+                else:
+                    print("ℹ️ 未检测到 Turnstile")
+
+                if turnstile_passed:
+                    break
+                print(f"⏳ 第 {ts_round} 轮 Turnstile 未通过，刷新页面重试...")
+                sb.sleep(5)
 
             if not turnstile_passed:
                 print("❌ Turnstile 验证最终未通过，脚本退出")
