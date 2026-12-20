@@ -44,8 +44,22 @@ return [window.screenX||0, window.screenY||0, window.outerHeight||0, window.inne
         window.outerWidth||0, window.innerWidth||0, window.devicePixelRatio||1].join('|');
 """
 
-with SB(uc=True, headless=False, locale_code="en-US") as sb:
-    print("=== bot-hosting login page real Turnstile v3 ===")
+IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
+PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
+sb_kwargs = {"uc": True, "headless": False, "locale_code": "en-US"}
+if IS_PROXY:
+    sb_kwargs["proxy"] = PROXY_SERVER
+    print("using proxy:", PROXY_SERVER)
+    try:
+        import requests
+        r = requests.get("https://www.cloudflare.com/cdn-cgi/trace",
+                         proxies={"http": PROXY_SERVER, "https": PROXY_SERVER}, timeout=20)
+        print("proxy trace:", " | ".join([l for l in r.text.splitlines() if l.startswith(("ip=", "loc=", "warp="))]))
+    except Exception as e:
+        print("proxy trace err:", type(e).__name__, e)
+
+with SB(**sb_kwargs) as sb:
+    print("=== bot-hosting login page real Turnstile v4 ===")
     try:
         sb.uc_open_with_reconnect("https://bot-hosting.net/login", reconnect_time=4)
         time.sleep(4)
