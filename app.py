@@ -202,7 +202,8 @@ function boxFromTokenInput() {
 var hit = findWidget(document) || boxFromTokenInput();
 if (!hit) return null;
 var hr = hit.getBoundingClientRect();
-return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2),
+        x: Math.round(hr.x), y: Math.round(hr.y), w: Math.round(hr.width), h: Math.round(hr.height)};
 """
 
 # Turnstile 脚本异步渲染，轮询等待组件出现
@@ -261,6 +262,32 @@ def turnstile_token(sb) -> str:
     token = js(sb, TURNSTILE_TOKEN_JS, "")
     return token if isinstance(token, str) else ""
 
+def _cdp_click_xy(sb, x: int, y: int) -> bool:
+    """通过 CDP 在页面视口坐标派发真实鼠标点击 (不受 X11 窗口偏移影响)"""
+    try:
+        driver = getattr(sb, "driver", None)
+        if driver is None:
+            return False
+        driver.execute_cdp_cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+        time.sleep(0.15)
+        driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})
+        time.sleep(0.08)
+        driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})
+        return True
+    except Exception as e:
+        print(f"⚠️ CDP 鼠标点击失败: {type(e).__name__}: {e}")
+        return False
+
+def save_debug_shot(sb, name: str):
+    try:
+        path = os.path.join(os.getcwd(), name)
+        sb.save_screenshot(path)
+        print(f"📸 已保存截图: {name}")
+    except Exception as e:
+        print(f"⚠️ 保存截图失败: {type(e).__name__}: {e}")
+
 def _click_turnstile(sb, locate_timeout=10) -> bool:
     coords = None
     errors = []
@@ -292,9 +319,16 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
         return False
 
 def click_turnstile(sb) -> bool:
+    coords = js(sb, TS_COORDS_JS)
+    if coords:
+        print(f"🎯 Turnstile 位置: iframe=({coords.get('x')},{coords.get('y')}) "
+              f"{coords.get('w')}x{coords.get('h')}, 点击点=({coords['cx']},{coords['cy']})")
+        # 1) CDP 视口坐标真实鼠标点击 (不受 X11 窗口偏移影响)
+        if _cdp_click_xy(sb, int(coords["cx"]), int(coords["cy"])):
+            time.sleep(2)
+            return True
     if _click_turnstile(sb):
         return True
-    coords = js(sb, TS_COORDS_JS)
     if coords:
         try:
             if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
@@ -328,9 +362,18 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
             clicks += 1
             print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
             click_turnstile(sb)
+            if clicks == 1:
+                time.sleep(3)
+                save_debug_shot(sb, f"ts_click1_{tag}.png")
             next_click = time.time() + 10 + random.uniform(0, 3)
         time.sleep(2)
     ok = bool(turnstile_token(sb))
+    if not ok:
+        save_debug_shot(sb, f"ts_failed_{tag}.png")
+        try:
+            diag_turnstile_dom(sb)
+        except Exception:
+            pass
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
     return ok
 
@@ -799,6 +842,12 @@ def main():
             # 处理弹窗中的 Turnstile
             turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
             if wait_turnstile_present(sb):
+                save_debug_shot(sb, "modal_turnstile.png")
+                try:
+                    ifr_info = js(sb, "return Array.prototype.map.call(document.querySelectorAll('iframe'), function(f){var r=f.getBoundingClientRect(); return (f.src||'').substring(0,80)+' ['+Math.round(r.x)+','+Math.round(r.y)+' '+Math.round(r.width)+'x'+Math.round(r.height)+']';}).join(' | ');", "")
+                    print(f"🖼️ 页面 iframe: {ifr_info}")
+                except Exception:
+                    pass
                 turnstile_passed = handle_turnstile(sb)
                 if not turnstile_passed:
                     print("❌ Turnstile 验证失败，尝试兜底点击...")
@@ -806,6 +855,8 @@ def main():
                         sb.cdp.click_captcha()  # 再次尝试点击 Turnstile 验证
                         sb.sleep(4)
                         turnstile_passed = bool(turnstile_token(sb))
+                        if not turnstile_passed:
+                            save_debug_shot(sb, "ts_after_fallback.png")
                     except Exception as e:
                         print(f"⚠️ 兜底点击失败: {e}")
                     # sb.save_screenshot("turnstile_failed.png")
